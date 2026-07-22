@@ -1,6 +1,5 @@
-# Final Project: Automated Hybrid Encryption System
-
-**Course:** Programming Oriented to Cybersecurity  
+# CipherHook: OS-Level File Encryption
+  
 **Developer:** Eder Gutiérrez  
 **Date:** February 24, 2026
 
