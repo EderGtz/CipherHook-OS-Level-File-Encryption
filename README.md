@@ -30,7 +30,7 @@ The primary objective is to solve the speed limitations of the RSA algorithm and
 ### B. Hybrid Cryptography Logic
 The system operates under the following mathematical workflow to ensure both security and efficiency:
 
-1. **Symmetric Encryption:** A random 16-byte *Session Key* is generated to encrypt the file using **AES-EAX**.
+1. **Symmetric Encryption:** A random 32-byte *Session Key* is generated to encrypt the file using **AES-256** in EAX mode.
    $$C = E_{AES\_K}(P)$$
 2. **Asymmetric Encryption:** The *Session Key* is encrypted using the **RSA-2048** Public Key.
    $$K_{enc} = E_{RSA\_Pub}(K)$$
@@ -38,14 +38,14 @@ The system operates under the following mathematical workflow to ensure both sec
 
 ### C. Event-Driven Architecture
 
-* **Observer Pattern:** Implemented via the `watchdog` library, subscribing to file system events where `on_closed` acts as the primary trigger.
-* **Security Filters:** A custom suffix system (`.ederLockAlgorithm`) was developed to prevent infinite encryption loops.
-* **Lifecycle Management:** A "Secure Deletion" policy using `path.unlink()` ensures the original plaintext file is destroyed immediately after successful encryption.
+* **Observer Pattern:** Implemented via the `watchdog` library, subscribing to file system events where `on_closed` acts as the primary trigger. Files renamed inside the directory are handled too.
+* **Security Filters:** A custom suffix system (`.ederLockAlgorithm`) prevents infinite encryption loops. It is added to the full name (`photo.jpg.ederLockAlgorithm`), so the original extension is restored on decryption. The key folder, the log and symbolic links are never encrypted.
+* **Lifecycle Management:** The original is deleted with `path.unlink()` only after the result is on disk. Existing files are never overwritten, and a file that fails is kept and reported without stopping the daemon.
 * **User-Friendly Interface:** Real-time visual guidance in the terminal to monitor ongoing processes.
 
 
 ## 3. Conclusion
-This implementation demonstrates that information security depends not only on algorithmic robustness but also on the supporting architecture. By integrating event-based monitoring, the system evolves from a manual tool into an automated, transparent security service. Using industry standards like **RSA-2048** and **AES-EAX** guarantees that data remains inaccessible without the corresponding private key, laying the groundwork for complex data protection systems in private clouds.
+This implementation demonstrates that information security depends not only on algorithmic robustness but also on the supporting architecture. By integrating event-based monitoring, the system evolves from a manual tool into an automated, transparent security service. With **RSA-2048** and **AES-256-EAX**, the encrypted files cannot be read without the private key.
 
 
 ## 4. Installation and Usage Guide
@@ -79,3 +79,17 @@ python main.py
 ```
 
 *Follow the on-screen instructions to generate RSA keys or start directory monitoring for encryption/decryption.*
+
+### D. Running the Tests
+
+```bash
+python -m unittest tests
+```
+
+## 5. Known Limitations
+
+* This is a learning project, not a replacement for audited encryption software.
+* Deleting a file does not wipe its blocks, so the plaintext could be recovered from the disk.
+* The private key is stored without a passphrase, readable only by its owner. Back it up: without it the files are lost.
+* A file moved in from outside the watched directory may not trigger the event. It is encrypted the next time the script starts.
+* Each file is read into memory, so very large files are not suitable.

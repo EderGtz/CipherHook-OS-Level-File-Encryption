@@ -6,37 +6,47 @@ from watchdog.observers import Observer
 from watchdog.events import FileSystemEventHandler
 from pathlib import Path
 import base64
+import os
 import zlib
 import sys
 import time
 import logging
 
+LOG_FILE = "./system.log"
+
 logging.basicConfig(
-    filename='./system.log',
+    filename=LOG_FILE,
     level=logging.INFO, #  (INFO, WARNING, ERROR, CRITICAL)
     format='%(asctime)s - %(levelname)s - %(message)s', # Date - Level - Message
     datefmt='%Y-%m-%d %H:%M:%S'
 )
 
 CRYPT_EXTENSION = ".ederLockAlgorithm"
+SESSION_KEY_BYTES = 32 # AES-256
 directory_to_watch = "./files_to_encrypt"
 keys_directory = "./rsa_keys/"
 
 '''
 Generate two rsa keys that can be used later to encrypt and decrypt
-specific files or inputs
+specific files or inputs. Existing keys are never replaced, because the
+files encrypted with them could not be recovered
 '''
 def generate_RSA_key(path):
     path = Path(path)
-    new_key = RSA.generate(2048)
-    private_key = new_key.export_key()
-    public_key = new_key.public_key().export_key()
-    
-    with open((path / "key.pri"), "wb") as f:
-        f.write(private_key)
+    path.mkdir(parents=True, exist_ok=True)
+    private_path = path / "key.pri"
+    public_path = path / "key.pub"
+    if private_path.exists() or public_path.exists():
+        raise FileExistsError(f"There are already RSA keys in {path}")
 
-    with open((path / "key.pub"), "wb") as f:
-        f.write(public_key)
+    new_key = RSA.generate(2048)
+    # Only the owner can read the private key
+    private_fd = os.open(private_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with open(private_fd, "wb") as f:
+        f.write(new_key.export_key())
+
+    with open(public_path, "xb") as f:
+        f.write(new_key.public_key().export_key())
 
 '''
 Return a cipher object PKCS1OAEP_Cipher
@@ -53,175 +63,158 @@ def encrypt(file_path):
     with open(file_path, "rb") as f:
         plaintext_from_file = f.read()
     compressed_text = zlib.compress(plaintext_from_file)
-    session_key = get_random_bytes(16) #used only for this file
+    session_key = get_random_bytes(SESSION_KEY_BYTES) #used only for this file
     cipher_aes = AES.new(session_key, AES.MODE_EAX)
-    ciphertex, tag = cipher_aes.encrypt_and_digest(compressed_text)
+    ciphertext, tag = cipher_aes.encrypt_and_digest(compressed_text)
     cipher_rsa, _ = get_rsa_cipher("pub")
     encrypted_session_key = cipher_rsa.encrypt(session_key)
-    msg_payload = encrypted_session_key + cipher_aes.nonce + tag + ciphertex
+    msg_payload = encrypted_session_key + cipher_aes.nonce + tag + ciphertext
     encrypted_text = base64.encodebytes(msg_payload) #alphanumeric text
     return encrypted_text
 
 def decrypt(file_path):
-    if file_path.suffix != CRYPT_EXTENSION:
-        logging.warning(f"Ommiting {file_path} since it does not have the right suffix for crypted files")
-        return
     with open(file_path, "rb") as f:
         encrypted_text = f.read()
     encrypted_bytes = BytesIO(base64.decodebytes(encrypted_text))
     cipher_rsa, keysize_in_bytes = get_rsa_cipher("pri")
-    '''
-    Since the information was encrypted useing 16 bytes, for reading the
-    information, it has to be readen by 16 bytes, and the last
-    part is encrypted text
-    ''' 
-    encryted_session_key = encrypted_bytes.read(keysize_in_bytes)
+    # The nonce and the tag are 16 bytes each. The session key length comes from
+    # the RSA block, so files made with the old 16-byte keys can still be read
+    encrypted_session_key = encrypted_bytes.read(keysize_in_bytes)
     nonce = encrypted_bytes.read(16)
     tag = encrypted_bytes.read(16)
-    ciphertex = encrypted_bytes.read()
-    session_key = cipher_rsa.decrypt(encryted_session_key)
-    cipher_aes = AES.new(session_key,AES.MODE_EAX, nonce)
-    decrypted = cipher_aes.decrypt_and_verify(ciphertex,tag)
-    plaintext = zlib.decompress(decrypted)
-    return plaintext
+    ciphertext = encrypted_bytes.read()
+    session_key = cipher_rsa.decrypt(encrypted_session_key)
+    cipher_aes = AES.new(session_key, AES.MODE_EAX, nonce)
+    decrypted = cipher_aes.decrypt_and_verify(ciphertext, tag)
+    return zlib.decompress(decrypted)
 
-class EncryptOnCreateHandler(FileSystemEventHandler):
+def report(message, level=logging.INFO):
+    logging.log(level, message)
+    print(message)
+
+'''
+Add the extension to the full name (photo.jpg -> photo.jpg.ederLockAlgorithm),
+so photo.jpg and photo.txt do not end up in the same file
+'''
+def get_encrypted_path(path):
+    return path.with_name(path.name + CRYPT_EXTENSION)
+
+def get_decrypted_path(path):
+    return path.with_name(path.name.removesuffix(CRYPT_EXTENSION))
+
+'''
+The keys and the log can be inside the watched directory. Encrypting the
+private key would make every file unrecoverable. Links are skipped because
+the real file would stay readable somewhere else
+'''
+def is_protected(path):
+    resolved = path.resolve()
+    return (
+        path.is_symlink()
+        or resolved.is_relative_to(Path(keys_directory).resolve())
+        or resolved == Path(LOG_FILE).resolve()
+    )
+
+'''
+Write the result and only then delete the original. Mode "x" fails if the
+destination exists, so no file is ever overwritten
+'''
+def replace_file(original, destination, transform):
+    before = original.stat()
+    content = transform(original)
+    with open(destination, "xb") as f:
+        try:
+            f.write(content)
+            f.flush()
+            os.fsync(f.fileno())
+            after = original.stat()
+            if (before.st_mtime_ns, before.st_size) != (after.st_mtime_ns, after.st_size):
+                raise OSError("the file changed while it was being processed")
+        except BaseException:
+            destination.unlink()
+            raise
+    original.unlink()
+
+'''
+Process one file and return if it was replaced. An error in one file is
+reported, but it does not stop the daemon and the original file is kept
+'''
+def process_file(path, destination, transform, action):
+    try:
+        replace_file(path, destination, transform)
+    except FileExistsError:
+        report(f"[!] {path} was not {action}: {destination.name} already exists", logging.ERROR)
+        return False
+    except Exception as error:
+        report(f"[!] {path} was not {action}: {error}", logging.ERROR)
+        return False
+    report(f"[*] File {action}: {path}")
+    return True
+
+def encrypt_file(path):
+    #Prevent to encrypt a file already encrypted
+    if path.name.endswith(CRYPT_EXTENSION) or is_protected(path):
+        report(f"[*] Omitting {path}", logging.WARNING)
+        return False
+    return process_file(path, get_encrypted_path(path), encrypt, "encrypted")
+
+def decrypt_file(path):
+    if not path.name.endswith(CRYPT_EXTENSION) or is_protected(path):
+        report(f"[*] Omitting {path}", logging.WARNING)
+        return False
+    return process_file(path, get_decrypted_path(path), decrypt, "decrypted")
+
+class FileHandler(FileSystemEventHandler):
+    def __init__(self, process):
+        self.process = process
+
     def on_closed(self, event):
-        path = Path(event.src_path)
-        #Prevent to encrypt a file already encrypted
-        if path.suffix == CRYPT_EXTENSION:
-            logging.warning(f"[*] Ommiting {path} since it is already crypted")
-            print(f"[*] Ommiting {path} since it is already crypted")
-            return
-        if event.is_directory:
-            for file in path.rglob("*"):
-                if file.is_file():
-                    crypted_file = encrypt(file)
-                    encrypted_path = file.with_suffix(CRYPT_EXTENSION)
-                    with open(encrypted_path,"wb") as f:
-                        f.write(crypted_file)
-                    logging.info(f"[*] File crypted: {file.name}")
-                    print(f"[*] File crypted: {file.name}")
-                    file.unlink() 
-        else:
-            crypted_file = encrypt(path)
-            encrypted_path = path.with_suffix(CRYPT_EXTENSION)
-            with open(encrypted_path,"wb") as f:
-                f.write(crypted_file)
-            logging.info(f"[*] File crypted: {path}")
-            print(f"[*] File crypted: {path}")
-            path.unlink()
+        self.process_event_path(event.src_path)
 
-class DecryptOnCreateHandler(FileSystemEventHandler):
-    def on_closed(self, event):
-        path = Path(event.src_path)
-        if event.is_directory:
-            for file in path.rglob("*"):
-                if file.is_file():
-                    decrypted_file = decrypt(file)
-                    if not decrypted_file:
-                        print(f"Failed while decrypting file: {file}")
-                        continue 
-                    file_without_lock_sufix = file.with_suffix("")
-                    with open(file_without_lock_sufix, "wb") as f:
-                        f.write(decrypted_file)
-                    logging.info(f"[*] File decrypted: {file}")  
-                    print(f"[*] File decrypted: {file}")   
-                    file.unlink()
-        else:
-            decrypted_file = decrypt(path)
-            if not decrypted_file:
-                logging.warning(f"Failed while decrypting file: {path}")
-                print(f"Failed while decrypting file: {path}")
-                return 
-            path_without_lock_sufix = path.with_suffix("")
-            with open(path_without_lock_sufix, "wb") as f:
-                f.write(decrypted_file)
-            logging.info(f"[*] File decrypted: {path}")
-            print(f"[*] File decrypted: {path}")
-            path.unlink()
+    #A file renamed inside the directory
+    def on_moved(self, event):
+        self.process_event_path(event.dest_path)
 
-def directory_watcher_crypt(directory):
+    def process_event_path(self, event_path):
+        path = Path(event_path)
+        #The file can be gone already, for example a temporary one
+        if path.is_file():
+            self.process(path)
+
+def process_path(directory, process):
     path = Path(directory)
     if path.is_file():
-        print(f"Crypting a file: {path}. The script will not watch the directory")
-        encrypted_path = path.with_suffix(CRYPT_EXTENSION)
-        encrypted_file = encrypt(path)
-        with open(encrypted_path, "wb") as f:
-            f.write(encrypted_file)
-        path.unlink()
+        print(f"Processing a file: {path}. The script will not watch the directory")
+        process(path)
         return
-    print(f"\n[*] Crypting all existing files in {directory}")
-    for file in path.rglob("*"):
-        if file.is_file():
-            if file.suffix == CRYPT_EXTENSION:
-                logging.warning(f"[*] Ommiting {path} since it is already crypted")
-                print(f"[*] Ommiting {path} since it is already crypted")
-                continue
-            crypted_file = encrypt(file)
-            encrypted_path = file.with_suffix(CRYPT_EXTENSION)
-            with open(encrypted_path,"wb") as f:
-                f.write(crypted_file)
-            logging.info(f"[*] File crypted: {file.name}")
-            print(f"[*] File crypted: {file.name}")
-            file.unlink() 
-    print("\n[*] Watching this directory... Press Ctrl+C to stop.")
-    handler = EncryptOnCreateHandler()
+    if not path.is_dir():
+        print(f"{path} does not exist")
+        return
+
+    #Watch first, so a file added during the first pass is not missed
     observer = Observer()
-    observer.schedule(handler, str(path), recursive=True)
+    observer.schedule(FileHandler(process), str(path), recursive=True)
     observer.start()
     try:
+        print(f"\n[*] Processing all existing files in {directory}")
+        #A list, since the directory changes while the files are processed
+        for file in list(path.rglob("*")):
+            if file.is_file():
+                process(file)
+        print("\n[*] Watching this directory... Press Ctrl+C to stop.")
         while True:
             time.sleep(1)
     except KeyboardInterrupt:
+        pass
+    finally:
         observer.stop()
-    observer.join()
-    return 
-
-def directory_watcher_decrypt(directory):
-    path = Path(directory)
-    if path.is_file():
-        print(f"Derypting a file: {path}. The script will not watch the directory")
-        decrypted_file = decrypt(path)
-        if not decrypted_file:
-            print(f"Failed while decrypting file: {path}")
-            return 
-        path_without_suffix = path.with_suffix("")
-        with open(path_without_suffix, "wb") as f:
-            f.write(decrypted_file)
-        path.unlink()
-        return
-    print(f"\n[*] Decrypting all existing files in {directory}")
-    for file in path.rglob("*"):
-        if file.is_file():
-            decrypted_file = decrypt(file)
-            if not decrypted_file:
-                print(f"Failed while decrypting file: {file}")
-                continue 
-            file_without_lock_sufix = file.with_suffix("")
-            with open(file_without_lock_sufix, "wb") as f:
-                f.write(decrypted_file)
-            logging.info(f"[*] File decrypted: {file}")
-            print(f"[*] File decrypted: {file}")    
-            file.unlink()
-    print("\n[*] Watching this directory... Press Ctrl+C to stop.")
-    handler = DecryptOnCreateHandler()
-    observer = Observer()
-    observer.schedule(handler, str(path), recursive=True)
-    observer.start()
-    try:
-        while True:
-            time.sleep(1)
-    except KeyboardInterrupt:
-        observer.stop()
-    observer.join()
-    return 
+        observer.join()
 
 def main():
     global directory_to_watch
     global keys_directory
 
-    print("""
+    print(r"""
                         Welcome to Eder's crypt and decrypt script
                                                                    _...--.
                                                    _____......----'     .'
@@ -276,7 +269,7 @@ Please, type an absolute path to the file or directory to keep watching and cryp
 or press enter to use the default directory ({directory_to_watch})\n""")
                 if folder_to_crypt:
                     directory_to_watch = folder_to_crypt
-                directory_watcher_crypt(directory_to_watch)
+                process_path(directory_to_watch, encrypt_file)
                 continue
 
             case 2:
@@ -290,17 +283,17 @@ Please, type an absolute path to the file or directory to keep watching and decr
 or press enter to use the default directory ({directory_to_watch})\n""")
                 if directory_to_decrypt:
                     directory_to_watch = directory_to_decrypt
-                directory_watcher_decrypt(directory_to_watch)
+                process_path(directory_to_watch, decrypt_file)
                 continue
             
             case 3:
                 print("""
                       !!!
-Warning: If you still have crypted files and you make another RSA keys, those 
-files will not be decrypted again, since every RSA key is unique
+Keep a copy of the private key in a safe place. Without it, the encrypted
+files cannot be recovered. Existing keys are never replaced
                       !!! 
 """)
-                desition = input(f"If you don't care, or you don't have any crypted files with {CRYPT_EXTENSION}, press enter\n")
+                desition = input("Press enter to continue, or type anything to go back\n")
                 if desition:
                     continue
                 while True:
@@ -317,7 +310,11 @@ files will not be decrypted again, since every RSA key is unique
                         keys_directory = keys_path
                     break
                 print("Generating RSA keys, please wait a moment...\n")
-                generate_RSA_key(keys_directory)
+                try:
+                    generate_RSA_key(keys_directory)
+                except OSError as error:
+                    report(f"[!] RSA keys were not generated: {error}", logging.ERROR)
+                    continue
                 logging.info("[*] RSA Keys generated")
                 print("[*] RSA Keys generated")
             case 4:
